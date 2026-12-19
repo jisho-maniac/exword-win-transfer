@@ -79,7 +79,8 @@ libusb Windows build. See the script for details.
 
 GPL-2.0 (see [LICENSE](LICENSE)), following libexword.
 libusb is LGPL-2.1 (`source/LGPL-2.1.txt`).
-Zadig is not bundled; get it from its official site.
+Driver setup embeds libwdi (LGPL-3.0, `source/libwdi/`), the core
+library of Zadig. Zadig itself is not bundled.
 
 EX-word and DATAPLUS are trademarks of CASIO COMPUTER CO., LTD.
 This project is not affiliated with CASIO.

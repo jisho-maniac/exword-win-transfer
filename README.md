@@ -42,7 +42,8 @@ Unofficial fan tool. Not affiliated with CASIO. Use at your own risk.
    may likewise be unrestorable without the original CD-ROM or
    data card (data-card content is used by inserting the card).
    If you already use libexword on Linux, skip this and copy your
-   existing `users.dat` into `data\` instead.
+   existing `users.dat` into `data\` instead, and enter the user
+   name you registered with (see the username note below).
 3. **Check:** Click 接続確認 (connection check, read-only) in the GUI.
    Your installed app list should appear.
 4. **Transfer:** Drag an app folder (folder name = 5-letter app ID,
@@ -52,6 +53,20 @@ Unofficial fan tool. Not affiliated with CASIO. Use at your own risk.
 
 Each connection ends the EX-word's waiting mode, so re-enter
 Library → Communication before every run.
+
+**About the authentication user name:** it is the name you chose
+when registering the device, and authentication uses it together
+with `data\users.dat`. It is saved in `data\username.txt` (open it
+in Notepad to check) and the GUI loads it at startup into the
+認証ユーザー名 field. There is no way to look the registered name
+up on the device afterwards, so do not lose `username.txt` and
+`users.dat` — keeping a backup copy is recommended. If the name
+does not match, authentication fails and transfers/deletions do
+not happen (the app list may still display without authentication,
+so a visible list does not guarantee transfers will work).
+A name that authenticates successfully is saved to
+`data\username.txt` automatically and loaded on the next launch
+(a name that fails authentication is not saved).
 
 Note: binding WinUSB may stop CASIO's official TextLoader from working
 on that PC. To restore, use Device Manager → CESG502 → Update driver →

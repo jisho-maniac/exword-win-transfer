@@ -272,7 +272,34 @@ static BOOL find_app_folder(const wchar_t *root, wchar_t *out, int out_size) {
 typedef struct {
     wchar_t commands[2048];   /* exword.exe へ送るコマンド列 (ASCII) */
     wchar_t done_msg[256];
+    wchar_t user[128];        /* 認証に成功したら username.txt へ保存する名前 */
 } Job;
+
+/* exword.exe の出力から失敗を検知する。
+ * 認証失敗でも一覧表示は通るため、終了コードや完了表示だけでは
+ * 転送・削除が行われていないことに気付けない (2026-12-20 実例)。
+ * 戻り値: 0=問題なし 2=認証失敗 3=その他の失敗 */
+static int scan_output_for_failure(const char *out) {
+    static const char *auth_markers[] = {
+        "Authentication failed", "Not authenticated",
+        "Invalid character in authkey", "Authkey wrong length",
+        "No username specified", NULL
+    };
+    static const char *fail_markers[] = {
+        "device not found", "Device was unplugged",
+        "Internal Server Error", "Internal server error",
+        "Unknown error", "Insufficient memory", NULL
+    };
+    if (!out) return 0;
+    for (int i = 0; auth_markers[i]; i++)
+        if (strstr(out, auth_markers[i])) return 2;
+    for (int i = 0; fail_markers[i]; i++)
+        if (strstr(out, fail_markers[i])) return 3;
+    return 0;
+}
+
+static BOOL valid_username(const wchar_t *u);
+static void save_username_file(const wchar_t *user);
 
 /* exword.exe を起動してコマンドを流し、出力をログへ */
 static DWORD WINAPI worker(LPVOID arg) {
@@ -329,11 +356,22 @@ static DWORD WINAPI worker(LPVOID arg) {
     WriteFile(in_w, narrow, (DWORD)strlen(narrow), &written, NULL);
     CloseHandle(in_w);
 
-    /* 出力を読みながらログへ (CP932想定で変換) */
+    /* 出力を読みながらログへ (CP932想定で変換)。
+     * 失敗検知のため生出力も貯める (マーカーが塊をまたいでも拾える)。 */
     char buf[4096];
     DWORD got;
+    char *all = NULL; size_t all_len = 0, all_cap = 0;
     while (ReadFile(out_r, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
         buf[got] = 0;
+        if (all_len + got + 1 > all_cap) {
+            size_t ncap = (all_len + got + 1) * 2 + 4096;
+            char *na = (char *)realloc(all, ncap);
+            if (na) { all = na; all_cap = ncap; }
+        }
+        if (all && all_len + got < all_cap) {
+            memcpy(all + all_len, buf, got);
+            all_len += got; all[all_len] = 0;
+        }
         wchar_t wide[8192];
         int n = MultiByteToWideChar(932, 0, buf, (int)got, wide, 8190);
         if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, buf, (int)got, wide, 8190);
@@ -354,17 +392,36 @@ static DWORD WINAPI worker(LPVOID arg) {
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    log_post(job->done_msg);
-    PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)code, 0);
+    int failure = scan_output_for_failure(all);
+    free(all);
+    if (failure == 2) {
+        log_post(L"\r\n【認証に失敗しました】転送・削除は行われていません。\r\n"
+                 L"認証ユーザー名が、辞書に登録した名前と合っているか確認してください。\r\n"
+                 L"（一覧が表示されていても、認証が通らないと転送・削除はできません）\r\n");
+        PostMessageW(g_hwnd, WM_APP_DONE, 2, 0);
+    } else if (failure == 3) {
+        log_post(L"\r\n【失敗しました】上の表示を確認してください。\r\n"
+                 L"辞書が待ち受け画面になっているか、ケーブルがつながっているかも確認してください。\r\n");
+        PostMessageW(g_hwnd, WM_APP_DONE, 3, 0);
+    } else {
+        /* 認証が通った名前を覚えておく。次回起動時に自動で読み込まれる。
+         * 認証失敗・機器が見つからない等のときは保存しない
+         * (間違った名前を次回へ持ち越さないため)。 */
+        if (job->user[0] && valid_username(job->user))
+            save_username_file(job->user);
+        log_post(job->done_msg);
+        PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)code, 0);
+    }
     free(newenv); free(job);
     return 0;
 }
 
 static void start_job(const wchar_t *commands, const wchar_t *done_msg,
-                      const wchar_t *status) {
+                      const wchar_t *status, const wchar_t *user) {
     Job *job = (Job *)calloc(1, sizeof(Job));
     wcsncpy(job->commands, commands, 2047);
     wcsncpy(job->done_msg, done_msg, 255);
+    if (user) wcsncpy(job->user, user, 127);
     set_running(TRUE, status);
     HANDLE th = CreateThread(NULL, 0, worker, job, 0, NULL);
     if (th) CloseHandle(th);
@@ -414,7 +471,7 @@ static void do_check_or_list(BOOL is_list) {
     log_append(is_list ? L"\r\n=== アプリ一覧 ===\r\n" : L"\r\n=== 接続確認 ===\r\n");
     start_job(cmds,
         L"\r\n終わりました。一覧が表示されていれば、ドライバと認証は正常です。\r\n",
-        is_list ? L"一覧を取得中…" : L"接続確認中…");
+        is_list ? L"一覧を取得中…" : L"接続確認中…", user);
 }
 
 static void do_transfer(void) {
@@ -495,7 +552,7 @@ static void do_transfer(void) {
     start_job(cmds,
         L"\r\n転送が終わりました。一覧にアプリが増えていれば成功です。\r\n"
         L"辞書のライブラリーから起動できるか確認してください。\r\n",
-        L"転送中…");
+        L"転送中…", user);
 }
 
 static void do_remove(void) {
@@ -529,7 +586,7 @@ static void do_remove(void) {
     _snwprintf(head, 256, L"\r\n=== 削除 %s ===\r\n", appid);
     log_append(head);
     start_job(cmds, L"\r\n削除が終わりました。一覧から消えていれば成功です。\r\n",
-              L"削除中…");
+              L"削除中…", user);
 }
 
 static void do_browse(void) {
@@ -581,7 +638,8 @@ static BOOL users_dat_exists(void) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
-static void save_username(const wchar_t *user) {
+/* data\username.txt へ書くだけ (ワーカースレッドからも呼べる) */
+static void save_username_file(const wchar_t *user) {
     wchar_t datadir[MAX_PATH], path[MAX_PATH];
     _snwprintf(datadir, MAX_PATH, L"%s\\data", g_exedir);
     CreateDirectoryW(datadir, NULL);
@@ -597,6 +655,10 @@ static void save_username(const wchar_t *user) {
         WriteFile(hf, "\r\n", 2, &written, NULL);
         CloseHandle(hf);
     }
+}
+
+static void save_username(const wchar_t *user) {
+    save_username_file(user);
     SetWindowTextW(g_user, user);
 }
 
@@ -749,7 +811,7 @@ static void su_new_execute(void) {
     start_job(cmds,
         L"\r\n登録が終わりました。「Authentication sucessful」と出ていれば成功です。\r\n"
         L"data\\users.dat があなたの鍵です。大切に保管してください。\r\n",
-        L"認証を登録中…");
+        L"認証を登録中…", user);
 }
 
 static LRESULT CALLBACK su_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -992,7 +1054,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
         add_label(hwnd, L"認証ユーザー名:", 12, 14, 110);
         g_user = add_edit(hwnd, IDC_USER, 124, 10, 140, 0);
-        add_label(hwnd, L"（data\\username.txt から読み込み）", 272, 14, 240);
+        add_label(hwnd, L"登録時の名前（data\\username.txt）", 272, 14, 264);
 
         add_label(hwnd, L"アプリ/ZIP:", 12, 48, 110);
         g_folder = add_edit(hwnd, IDC_FOLDER, 124, 44, 250, 0);
@@ -1074,7 +1136,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_DONE:
-        set_running(FALSE, L"終わりました。結果は下の表示を確認してください。");
+        if (wp == 2) {
+            set_running(FALSE, L"認証に失敗しました。転送・削除は行われていません。");
+            MessageBoxW(hwnd,
+                L"認証に失敗しました。\r\n\r\n"
+                L"認証ユーザー名が、辞書に登録した名前と合っているか確認してください。\r\n"
+                L"転送・削除は行われていません。\r\n\r\n"
+                L"（アプリ一覧は認証が通らなくても表示されることがあります）",
+                L"EX-word 転送ツール", MB_OK | MB_ICONWARNING);
+        } else if (wp == 3) {
+            set_running(FALSE, L"失敗しました。下の表示を確認してください。");
+            MessageBoxW(hwnd,
+                L"処理に失敗しました。\r\n\r\n"
+                L"辞書が「ライブラリー → 通信」の待ち受け画面になっているか、"
+                L"USBケーブルがつながっているか確認して、もう一度お試しください。",
+                L"EX-word 転送ツール", MB_OK | MB_ICONWARNING);
+        } else {
+            set_running(FALSE, L"終わりました。結果は下の表示を確認してください。");
+        }
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
